@@ -1,0 +1,186 @@
+name: Checks
+
+# Consolidated PR and merge-queue gates (unit tests, Go tests, docs checks,
+# actionlint, and zizmor). No `paths:` filter: a path-filtered workflow never
+# reports on pull requests it skips, so none of its jobs could be required.
+#
+# actionlint (workflow syntax, expressions, shellcheck on `run:` scripts) and
+# zizmor (security audits) run from container images pinned by digest;
+# Renovate's github-actions manager bumps the docker:// references.
+on:
+  pull_request:
+  push:
+    branches: [main]
+  # The merge queue's checks run on the merge group's commit.
+  merge_group:
+    types: [checks_requested]
+
+permissions:
+  contents: read
+
+jobs:
+  unit:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.15'
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update && sudo apt-get install -y bats nodejs shellcheck
+          pip install -r .github/requirements-ci.txt
+
+      # Ubuntu's AppArmor policy blocks unprivileged user namespaces; the
+      # Ignition credential tests run inside one (unshare --user).
+      - name: Allow unprivileged user namespaces
+        run: |
+          if [ -e /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          fi
+
+      - name: Set up just
+        uses: taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b # v2.91.7
+        with:
+          tool: just@1.60.0
+
+      # The helper tests build bluefinctl (tests/unit/conftest.py host_bin).
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: files/homelab/cluster/go.mod
+          cache: false
+
+      - name: Lint Python
+        run: just lint-python
+
+      - name: Run unit tests
+        run: just test-unit
+
+      # The floor is .coveragerc's fail_under, which `just test-unit` already
+      # enforces; this step only renders the same report for the summary.
+      - name: Python coverage summary
+        run: python -m coverage report --format=markdown >> "${GITHUB_STEP_SUMMARY}"
+
+      # The `root` tests (pytest.ini) change ownership and drop privileges for
+      # real, so the unprivileged run above skips them; here an unprivileged
+      # run fails (tests/unit/conftest.py). Last, and with no coverage, cache
+      # or bytecode, so it leaves nothing root-owned in the checkout.
+      - name: Run root unit tests
+        run: sudo --preserve-env=CI env "PATH=${PATH}" PYTHONDONTWRITEBYTECODE=1 python3 -m pytest -m root -p no:cacheprovider
+
+  # The Go modules the image builds. Their element runs `go vet` and
+  # `go test` inside the image build, so a failing or flaky test would
+  # otherwise surface only on main, as a failed release. -race is extra here:
+  # the race detector needs cgo, which the element disables.
+  # tests/unit/test_ci_workflows.py fails when a go.mod is missing here.
+  go:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        module:
+          - files/homelab/cluster
+    defaults:
+      run:
+        working-directory: ${{ matrix.module }}
+    # As in the image build: offline, vendored dependencies.
+    env:
+      GOFLAGS: -mod=vendor
+      GOPROXY: "off"
+      GOTOOLCHAIN: local
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # Dependencies are vendored, so there is no module cache to restore.
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: ${{ matrix.module }}/go.mod
+          cache: false
+
+      - name: gofmt
+        run: |
+          set -euo pipefail
+          unformatted="$(go list -f '{{.Dir}}' ./... | xargs gofmt -l)"
+          if [ -n "${unformatted}" ]; then
+            printf '::error::gofmt -l reports unformatted files:\n%s\n' "${unformatted}"
+            exit 1
+          fi
+
+      - name: go vet
+        run: go vet ./...
+
+      - name: go test -race
+        run: go test -race ./...
+
+      # A count, not a duration: when a duration runs out, Go before 1.27 can
+      # report "context deadline exceeded" as a failure (golang/go#75804).
+      - name: go fuzz smoke
+        run: |
+          set -euo pipefail
+          go test -run=^$ -fuzz=FuzzParse -fuzztime=250000x ./internal/conf
+          go test -run=^$ -fuzz=FuzzPullURL -fuzztime=250000x ./internal/host/bootorigin
+
+  docs:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.15'
+
+      - name: Install dependencies
+        run: pip install -r .github/requirements-ci.txt
+
+      - name: Run docs checks
+        run: python .github/scripts/docs-checks.py
+
+  actionlint:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # Reads .github/actionlint.yaml (runner labels newer than its list).
+      - name: actionlint
+        uses: docker://docker.io/rhysd/actionlint:1.7.12@sha256:b1934ee5f1c509618f2508e6eb47ee0d3520686341fec936f3b79331f9315667
+        with:
+          args: -color
+
+  zizmor:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # The read-only token enables the online audits (impostor commits,
+      # known-vulnerable actions, ref/version mismatches).
+      - name: zizmor
+        uses: docker://ghcr.io/zizmorcore/zizmor:1.32.0@sha256:3014cc8f68f663935f69b3c3e0e41f5ce102b268d97db13db0f62208747f860d
+        env:
+          GH_TOKEN: ${{ github.token }}
+        with:
+          args: --format=github .

@@ -1,0 +1,126 @@
+name: Warm BuildStream cache
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - ".github/workflows/cache-warm.yml"
+      - "Justfile"
+      - "project.conf"
+      - "include/**"
+      - "patches/**"
+      - "scripts/kernel-cache.sh"
+      - "scripts/check-release-keys.sh"
+      - "scripts/ci-runner-disk.sh"
+      - "elements/freedesktop-sdk.bst"
+      - "elements/plugins/**"
+      - "elements/base/**"
+      - "elements/bluefin-server/initrd/initrd-microcode.bst"
+      - "elements/bluefin-server/keys/linux-module-cert.bst"
+      - "elements/bluefin-server/nfs-utils.bst"
+      - "elements/bluefin-server/rpcbind.bst"
+      - "elements/bluefin-server/os-host.bst"
+      - "elements/homebrew/seed.bst"
+      - "elements/k0s/**"
+      - "elements/kernel/**"
+      - "elements/kubeadm/**"
+      - "elements/nvidia/**"
+      - "elements/oci/k0s-sysext.bst"
+      - "elements/oci/nvidia-container-toolkit-sysext.bst"
+      - "elements/runtimes/podman-runtime.bst"
+      - "elements/runtimes/docker-bin.bst"
+      - "elements/zfs/**"
+      - "files/dev-keys/**"
+      - "files/release-keys/**"
+      - "files/homebrew/**"
+      - "files/homelab/cluster/**"
+      - "files/k0s/sysext/**"
+      - "files/kernel-lts/**"
+      - "files/nvidia-container-toolkit/sysext/**"
+      - "files/runtimes/podman/**"
+  schedule:
+    - cron: "30 3 * * 0"
+  workflow_dispatch:
+
+# A seed must not occupy build.yml's serialized release queue.
+# Finish the current warming run; GitHub keeps only the latest pending one.
+concurrency:
+  group: cache-seed-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  sdk-cache:
+    if: github.ref == 'refs/heads/main'
+    # CASD_CLIENT_KEY lives in this environment, which only main may use.
+    environment: bst-cache
+    runs-on: ${{ matrix.arch == 'aarch64' && 'ubuntu-24.04-arm' || 'ubuntu-26.04' }}
+    timeout-minutes: 360
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: ${{ fromJSON(github.event_name == 'push' && '["x86_64"]' || '["x86_64", "aarch64"]') }}
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up just
+        uses: taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b # v2.91.7
+        with:
+          tool: just@1.60.0
+
+      - name: Set up runner disk space
+        run: bash scripts/ci-runner-disk.sh
+
+      - name: Build and push shared SDK, userspace, and runtime outputs (${{ matrix.arch }})
+        id: seed
+        env:
+          BST_FLAGS: ${{ matrix.arch == 'aarch64' && '-o arch aarch64' || '' }}
+          CASD_CLIENT_CERT: ${{ vars.CASD_CLIENT_CERT }}
+          CASD_CLIENT_KEY: ${{ secrets.CASD_CLIENT_KEY }}
+        run: bash scripts/kernel-cache.sh seed shared
+
+  kernel-cache:
+    needs: sdk-cache
+    # A failed Brew seed must not suppress both independent kernel variants.
+    if: ${{ !cancelled() && github.ref == 'refs/heads/main' }}
+    # CASD_CLIENT_KEY lives in this environment, which only main may use.
+    environment: bst-cache
+    runs-on: ${{ matrix.arch == 'aarch64' && 'ubuntu-24.04-arm' || 'ubuntu-26.04' }}
+    timeout-minutes: 240
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: ${{ fromJSON(github.event_name == 'push' && '["x86_64"]' || '["x86_64", "aarch64"]') }}
+        variant: [release, dev]
+        kernel: [lts, mainline]
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up just
+        uses: taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b # v2.91.7
+        with:
+          tool: just@1.60.0
+
+      - name: Set up runner disk space
+        run: bash scripts/ci-runner-disk.sh
+
+      - name: Build and push the ${{ matrix.variant }} ${{ matrix.kernel }} kernel outputs (${{ matrix.arch }})
+        id: seed
+        env:
+          BST_FLAGS: ${{ matrix.arch == 'aarch64' && '-o arch aarch64' || '' }}
+          CASD_CLIENT_CERT: ${{ vars.CASD_CLIENT_CERT }}
+          CASD_CLIENT_KEY: ${{ secrets.CASD_CLIENT_KEY }}
+        run: bash scripts/kernel-cache.sh seed ${{ matrix.variant }} ${{ matrix.kernel }}
+

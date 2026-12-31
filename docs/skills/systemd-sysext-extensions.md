@@ -1,0 +1,59 @@
+---
+name: systemd-sysext-extensions
+description: BuildStream and runtime contracts for systemd-sysext and systemd-confext extensions, including kernel-module loading via bluefin-sysext-modules.
+metadata:
+  type: reference
+  status: stable
+  last_updated: "2026-12-27"
+  context7-sources:
+    - /systemd/systemd
+---
+# Sysext Packaging and Internals
+
+Operator documentation (complete 18-sysext matrix, `updatectl` workflow, and troubleshooting) lives in [`docs/sysexts/index.md`](../sysexts/index.md). This skill covers element packaging and invariants.
+
+## When to Use
+
+- Adding or modifying a `systemd-sysext` element under `elements/oci/` or `elements/runtimes/`.
+- Debugging `bluefin-sysext-modules`, `bluefin-sysext-fetch.service`, or `bluefin-sysext-activate.service`.
+
+## Shipped Extensions (18)
+
+On `x86_64`, Bluefin Server ships 18 extensions (16 image-locked, 2 independent). On `aarch64`, it ships 16 (`amd-gpu` and `intel-gpu` are `x86_64`-only):
+
+- **Image-locked (16)** (`ID=bluefin-server`, `VERSION_ID=<image-version>`, `extension-release.<name>_<ver>`):
+  `zfs`, `kubeadm`, `homelab`, `argo-workflows`, `mcp`, `kubestellar`, `nvidia-open-595`, `nvidia-open-620`, `amd-gpu`, `intel-gpu`, `firmware-server-nic`, `podman`, `docker`, `nspawn-org`, `tailscale`, `netbird`.
+- **Independent (2)** (`ID=_any`, unversioned `extension-release.<name>`):
+  `k0s`, `nvidia-container-toolkit`.
+
+All 18 pack with `include/sysext.yml` (erofs + zstd) and ship in `oci/bluefin-server-image.bst`. Ten are bundled on the USB installer ESP (`bluefin/extensions/`); `k0s`, `zfs`, `nvidia-open-*`, `amd-gpu`, `intel-gpu`, `firmware-server-nic`, and `nvidia-container-toolkit` are not.
+
+## Delivery and Activation
+
+- **Image-locked**: `/usr/lib/sysupdate.d/<NN>-<name>.transfer` + `<name>.feature` → `/var/lib/extensions/<name>_<ver>.raw`.
+- **Independent**: `/usr/lib/sysupdate.<comp>.d/<NN>-<comp>.transfer` → staged outside `/var/lib/extensions/` and copied to `/run/extensions/` on activation.
+- **`bluefin-sysext-fetch.service`**: opt-in oneshot (enabled by Homelab and Home Server templates). Once per version (stamped in `/var/lib/bluefin-sysext-fetch/<ver>`), prefers `<ESP>/bluefin/extensions/` (unsigned `SHA256SUMS`), then boot origin (`Verify=yes`), then `systemd-sysupdate update`.
+- **`bluefin-sysext-activate.service`**: re-requests `multi-user.target` after merging so enable links inside newly merged extensions activate in the same boot.
+- **Podman Quadlet**: `podman-sysext` also ships `podman-user-generator` (wired to `/usr/lib/bluefin/podman/podman`) and opt-in user units (`podman-auto-update.{service,timer}`, `podman-clean-transient.service`, `podman-kube@.service`, `podman-restart.service`, `podman-user-wait-network-online.service`), disabled by default in `80-bluefin-podman.preset`.
+
+## Kernel-module sysexts
+
+- Each kernel-module extension (`zfs`, `nvidia-open-595`, `nvidia-open-620`, `amd-gpu`, `intel-gpu`) ships no `modules.*` index (an index inside an extension would shadow the base image's or another extension's index).
+- `/usr/libexec/bluefin-sysext-modules` (symlink to `bluefin-host`) builds a combined index under `/run/bluefin/kmods` and invokes `modprobe`.
+- All five elements enforce exactly one kernel version under `/usr/lib/modules` (`tests/unit/test_kmod_sysexts.py`).
+
+## Packaging Constraints
+
+- Never ship `/usr/lib/os-release` inside a sysext.
+- Never symlink `/etc/ssh/sshd_config.d/*` directly into an extension path.
+- Include new sysexts in `elements/oci/bluefin-server-image.bst`, `elements/oci/bluefin-server-sbom.bst`, `Justfile` `validate`, `docs/sysexts/index.md`, and a subpage under `docs/sysexts/`.
+
+## Verification
+
+- [ ] `pytest tests/unit/test_sysext_export_contract.py tests/unit/test_sysext_pack_contract.py tests/unit/test_sysext_fetch.py tests/unit/test_sysext_modules.py tests/unit/test_kmod_sysexts.py` passes.
+- [ ] `pytest tests/unit/test_docs_contracts.py` passes.
+
+## See also
+
+- [`docs/sysexts/index.md`](../sysexts/index.md) — operator guide.
+- [k0s-sysext.md](k0s-sysext.md), [kubeadm-sysext.md](kubeadm-sysext.md), [nvidia-sysext.md](nvidia-sysext.md), [homelab-profile.md](homelab-profile.md).
