@@ -1,0 +1,73 @@
+---
+name: systemd-sysupdate-verification
+description: Maintainer reference for systemd-sysupdate transfers, in-element SHA256SUMS.gpg signing, SPDX SBOM, publish-release.sh, attestations, and signing-key rotation.
+metadata:
+  type: reference
+  status: stable
+  last_updated: "2026-12-27"
+  context7-sources:
+    - /systemd/systemd
+---
+# Release Signing, SBOM, and Publishing Internals
+
+Operator verification (`gpgv`, `updatectl`, `gh attestation verify`) and update health live in [`docs/updates.md`](../updates.md). This skill covers maintainer signing, SBOM, and publishing internals.
+
+## When to Use
+
+- Editing `files/os/sysupdate.d/`, `scripts/publish-release.sh`, or `elements/oci/bluefin-server-sbom.bst`.
+- Rotating the `SHA256SUMS.gpg` signing key or debugging `promote-stable.yml` provenance checks.
+
+## Transfers and Keyring
+
+Base transfers (`files/os/sysupdate.d/`): `10-usr.transfer`, `11-usr-verity.transfer`, `20-uki.transfer`.
+
+Optional image-locked feature transfers (`ProtectVersion=%A`, `InstancesMax=2`):
+- `30-zfs`, `31-kubestellar`, `32-kubeadm`, `33-nvidia-open-595`, `34-nvidia-open-620`, `35-homelab`, `36-argo-workflows`, `37-mcp`, `41-podman`, `42-docker`, `43-nspawn-org`, `44-tailscale`, `45-netbird`, `46-amd-gpu`, `47-firmware-server-nic`, `48-intel-gpu`.
+
+Independent component transfers:
+- `files/os/sysupdate.k0s.d/70-k0s.transfer`
+- `files/os/sysupdate.nvidia-container-toolkit.d/71-nvidia-container-toolkit.transfer`
+
+`bluefin-server/os-sysupdate-keys.bst` installs the public keyring at `/usr/lib/systemd/import-pubring.pgp` (checked in as `files/os/sysupdate-keys/import-pubring.gpg`). Both `systemd-sysupdate` and initrd `rd.systemd.pull` verify `SHA256SUMS.gpg` against this keyring.
+
+- `testing` channel: `os-sysupdate.bst` generates `/usr/lib/sysupdate-testing.d/` pointing at the rolling `testing` GitHub pre-release (`https://github.com/projectbluefin/server/releases/download/testing/`). Operators opt in with a `tmpfiles.d` symlink (`L /run/sysupdate.d - - - - /usr/lib/sysupdate-testing.d` in `/etc/tmpfiles.d/bluefin-testing.conf`), so `systemd-sysupdate` and `updatectl` work natively on both `stable` and `testing`.
+- `stable-aarch64` channel: on `aarch64`, `os-sysupdate.bst`, `os-k0s-sysupdate.bst`, and `os-nvidia-container-toolkit-sysupdate.bst` rewrite the transfer source URL to the rolling `stable-aarch64` GitHub pre-release (`https://github.com/projectbluefin/server/releases/download/stable-aarch64/`), omit the x86_64-only `amd-gpu`/`intel-gpu` transfers and features, and omit `/usr/lib/sysupdate-testing.d/`.
+
+## In-Element Signing (`oci/bluefin-server-image.bst`)
+
+The image element hashes every top-level release asset (`*.raw *.efi *.raw.zst *.spdx.json *.bu *.ign`) into `SHA256SUMS`, signs it with `files/boot-keys/sysupdate-signing.asc` to produce `SHA256SUMS.gpg`, and asserts `gpgv --keyring /boot-keys/import-pubring.pgp SHA256SUMS.gpg SHA256SUMS` inside the build sandbox.
+
+It also exports `sysupdate-keys/import-pubring.pgp` for `release-dry-run` (not published in GitHub Releases or OCI layers).
+
+## SPDX 2.3 SBOM (`elements/oci/bluefin-server-sbom.bst`)
+
+- Covers base `/usr`, kernel, all 18 sysexts (`zfs`, `kubeadm`, `homelab`, `argo-workflows`, `mcp`, `kubestellar`, `nvidia-open-595`, `nvidia-open-620`, `nvidia-container-toolkit`, `amd-gpu`, `intel-gpu`, `firmware-server-nic`, `k0s`, `podman`, `docker`, `nspawn-org`, `tailscale`, `netbird`), and `homebrew/seed.bst`.
+- Records the exact pinned `freedesktop-sdk` release version from `elements/freedesktop-sdk.bst`.
+- Sets `creationInfo.created` from `SOURCE_DATE_EPOCH` (`2011-11-11T11:11:11Z`) for deterministic builds.
+
+## Publishing (`scripts/publish-release.sh`)
+
+- **`build.yml` (`release` job on `main`)**: verifies `SHA256SUMS.gpg`, pushes ORAS OCI artifact `ghcr.io/<owner>/bluefin-server:<ver>`, attaches Sigstore provenance + SPDX SBOM attestations, updates the rolling `testing` GitHub Pre-release (with a per-build changelog since the previous `testing` build), and moves `:testing` to that version (`tag-channel`).
+- **`promote-stable.yml` (Tuesdays)**: see [`ci-tooling.md`](ci-tooling.md) for the blocker rules, provenance/upgrade/rollback gates, and SLSA VSA emitted before creating the versioned GitHub Release `v<ver>` and promoting the exact digest to `:stable`, `:latest`, and GitHub Latest.
+- **`release-dry-run`**: runs `verify`, pushes to a digest-pinned local `registry` service container, and renders the rolling `testing` pre-release via `release-channel --dry-run` on PRs that build.
+
+`bluefin-server_<ver>.size.json` is uploaded unsigned alongside the release for CI informational tracking.
+
+## Rotating the Signing Key
+
+1. Add the new public key to `files/os/sysupdate-keys/import-pubring.gpg` alongside the old key.
+2. Ship a **bridge release** signed with the old key so existing nodes trust both keys.
+3. Update `SYSUPDATE_SIGNING_KEY` in the `release` GitHub environment and publish the next release signed with the new key.
+4. Once nodes have rotated, remove the old public key in a follow-up release.
+
+## Verification
+
+- [ ] `pytest tests/unit/test_sysupdate_transfers.py tests/unit/test_publish_release.py tests/unit/test_sbom_finalize.py` passes.
+- [ ] `just validate` passes.
+- [ ] On a node: `gpgv --keyring /usr/lib/systemd/import-pubring.pgp SHA256SUMS.gpg SHA256SUMS` succeeds.
+
+## See also
+
+- [`docs/updates.md`](../updates.md) — operator guide.
+- [secure-boot-keys.md](secure-boot-keys.md) — key inventory and CI secrets.
+- [ci-tooling.md](ci-tooling.md) — release workflows.

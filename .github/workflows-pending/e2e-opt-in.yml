@@ -1,0 +1,146 @@
+name: Opt-in feature e2e
+
+# Manual QEMU checks of the opt-in features build.yml's boot test never
+# boots: mDNS between appliances, the kubeadm and homelab sysexts as a
+# cluster, k0s, and the NVIDIA sysexts. Each matrix entry is one scenario
+# of scripts/ci/e2e-opt-in.sh on the latest release (or the dispatched
+# tag), verified against the committed release keyring, with the harness
+# checked out at that release's commit. Nothing is built or published.
+# promote-stable.yml calls this workflow every Tuesday.
+on:
+  workflow_dispatch:
+    inputs:
+      release:
+        description: Release tag to test (v<version>); empty for the latest release
+        required: false
+        default: ''
+  workflow_call:
+    inputs:
+      release:
+        description: Release tag to test (v<version>); empty for the latest release
+        required: false
+        type: string
+        default: ''
+
+permissions:
+  contents: read
+
+concurrency:
+  group: e2e-opt-in-${{ inputs.release || github.run_id }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    outputs:
+      tag: ${{ steps.tag.outputs.tag }}
+      version: ${{ steps.tag.outputs.version }}
+      sha: ${{ steps.tag.outputs.sha }}
+    steps:
+      - name: Set up oras
+        uses: oras-project/setup-oras@7aaaa39a92a58d993bf61fb110ec1fe52ce4b965 # v2.0.5
+        with:
+          url: https://github.com/oras-project/oras/releases/download/v1.3.6/oras_1.3.6_linux_amd64.tar.gz
+          checksum: 66fb0ad7206f3f6fa77ed5b552049d364ccf4b50b1684554f731f76302b52ca0
+
+      - name: Resolve the release
+        id: tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          REQUESTED: ${{ inputs.release }}
+        run: |
+          set -euo pipefail
+          tag="${REQUESTED:-$(gh release view --json tagName --jq .tagName)}"
+          [[ "${tag}" =~ ^v[0-9][0-9A-Za-z.]{0,16}$ ]] || { echo "::error::not a release tag: ${tag}"; exit 1; }
+          version="${tag#v}"
+          ref="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/bluefin-server:${version}"
+          sha="$(oras manifest fetch "${ref}" | jq -r '.annotations["org.opencontainers.image.revision"] // empty')"
+          [ -n "${sha}" ] || { echo "::error::${ref} has no org.opencontainers.image.revision annotation"; exit 1; }
+          {
+            echo "tag=${tag}"
+            echo "version=${version}"
+            echo "sha=${sha}"
+          } >> "$GITHUB_OUTPUT"
+          echo "Testing release ${tag} (${sha})"
+
+  e2e:
+    needs: release
+    runs-on: ubuntu-26.04
+    # Slowest measured scenario is ~15m (homelab-cluster); 60m allows one retry.
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        # tests/unit/test_ci_e2e_opt_in.py fails if this drifts from
+        # `scripts/ci/e2e-opt-in.sh --scenarios`.
+        scenario: [mdns, kubeadm, nvidia, hardware, k0s, homelab-cluster, homelab-templates, homelab-installer, resilience]
+    steps:
+      - name: Checkout the release's commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.release.outputs.sha }}
+          persist-credentials: false
+
+      # The release set (~3 GB) and the guests' disks go on /mnt.
+      - name: Put dist/ on the runner's large disk
+        run: |
+          set -euo pipefail
+          sudo install -d -o "$(id -u)" -g "$(id -g)" /mnt/dist
+          mkdir dist
+          sudo mount --bind /mnt/dist dist
+
+      - name: Set up oras
+        uses: oras-project/setup-oras@7aaaa39a92a58d993bf61fb110ec1fe52ce4b965 # v2.0.5
+        with:
+          url: https://github.com/oras-project/oras/releases/download/v1.3.6/oras_1.3.6_linux_amd64.tar.gz
+          checksum: 66fb0ad7206f3f6fa77ed5b552049d364ccf4b50b1684554f731f76302b52ca0
+
+      - name: Download and verify the release set
+        env:
+          VERSION: ${{ needs.release.outputs.version }}
+        run: |
+          set -euo pipefail
+          oras pull -o dist/release "ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/bluefin-server:${VERSION}"
+          bash scripts/publish-release.sh verify dist/release "${VERSION}" files/os/sysupdate-keys/import-pubring.gpg
+
+      - name: Install QEMU and OVMF
+        run: bash scripts/ci/install-qemu-ovmf.sh
+
+      - name: Install the scenarios' other host tools
+        run: bash scripts/ci/e2e-opt-in.sh --install-tools
+
+      - name: End to end (${{ matrix.scenario }})
+        env:
+          SCENARIO: ${{ matrix.scenario }}
+        run: |
+          if ! grep -qx "${SCENARIO}" < <(bash scripts/ci/e2e-opt-in.sh --scenarios); then
+            echo "::notice::this release predates the ${SCENARIO} scenario; skipped"
+            exit 0
+          fi
+          if ! bash scripts/ci/e2e-opt-in.sh "${SCENARIO}" dist/release; then
+            echo "::warning title=e2e (${SCENARIO}) retry::attempt 1 failed; retrying once"
+            mkdir -p dist/dogfood-attempt1
+            cp -a dist/dogfood-* dist/dogfood-attempt1/ 2>/dev/null || true
+            bash scripts/ci/e2e-opt-in.sh "${SCENARIO}" dist/release || exit $?
+            echo "::warning title=e2e flake (${SCENARIO})::passed on retry 2"
+            printf '{"scenario":"%s","attempts":2,"outcome":"flake"}\n' "${SCENARIO}" > "dist/e2e-${SCENARIO}.flaked.json"
+            if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+              printf "\n> **Flake:** \`%s\` failed attempt 1 and passed on retry 2.\n" "${SCENARIO}" >> "${GITHUB_STEP_SUMMARY}"
+            fi
+          fi
+
+      - name: Upload the guests' logs
+        if: ${{ always() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: e2e-logs-${{ matrix.scenario }}
+          path: |
+            dist/e2e-*.json
+            dist/dogfood-*/*.log
+            dist/dogfood-*/*.txt
+            dist/dogfood-*/*-set/dogfood-serial.log
+            dist/dogfood-attempt1/*/*.log
+          if-no-files-found: ignore
+          retention-days: 14

@@ -1,0 +1,101 @@
+{
+  "ignition": {
+    "version": "3.6.0"
+  },
+  "passwd": {
+    "users": [
+      {
+        "name": "root",
+        "sshAuthorizedKeys": [
+          "# REPLACE with your SSH public key, e.g. ssh-ed25519 AAAA... you@example.com"
+        ]
+      }
+    ]
+  },
+  "storage": {
+    "files": [
+      {
+        "overwrite": true,
+        "path": "/etc/sysupdate.d/kubeadm.feature.d/50-homelab.conf",
+        "contents": {
+          "compression": "",
+          "source": "data:,%5BFeature%5D%0AEnabled%3Dtrue%0A"
+        },
+        "mode": 420
+      },
+      {
+        "overwrite": true,
+        "path": "/etc/sysupdate.d/homelab.feature.d/50-homelab.conf",
+        "contents": {
+          "compression": "",
+          "source": "data:,%5BFeature%5D%0AEnabled%3Dtrue%0A"
+        },
+        "mode": 420
+      },
+      {
+        "overwrite": true,
+        "path": "/etc/sysupdate.d/argo-workflows.feature.d/50-homelab.conf",
+        "contents": {
+          "compression": "",
+          "source": "data:,%5BFeature%5D%0AEnabled%3Dtrue%0A"
+        },
+        "mode": 420
+      },
+      {
+        "overwrite": true,
+        "path": "/etc/sysupdate.d/mcp.feature.d/50-homelab.conf",
+        "contents": {
+          "compression": "",
+          "source": "data:,%5BFeature%5D%0AEnabled%3Dtrue%0A"
+        },
+        "mode": 420
+      },
+      {
+        "overwrite": true,
+        "path": "/etc/sysupdate.d/kubestellar.feature.d/50-homelab.conf",
+        "contents": {
+          "compression": "",
+          "source": "data:,%5BFeature%5D%0AEnabled%3Dtrue%0A"
+        },
+        "mode": 420
+      },
+      {
+        "overwrite": true,
+        "path": "/etc/tmpfiles.d/50-bluefin-homelab.conf",
+        "contents": {
+          "compression": "",
+          "source": "data:,C%20%2Fetc%2Fbluefin%2Fhomelab.conf%20-%20-%20-%20-%20%2Fetc%2Fbluefin%2Fhomelab.conf.template%0A"
+        },
+        "mode": 420
+      },
+      {
+        "overwrite": true,
+        "path": "/etc/bluefin/homelab.conf.template",
+        "contents": {
+          "compression": "gzip",
+          "source": "data:;base64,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"
+        },
+        "mode": 384
+      }
+    ],
+    "links": [
+      {
+        "overwrite": true,
+        "path": "/etc/systemd/system/multi-user.target.wants/kubeadm-init.service",
+        "target": "/usr/lib/systemd/system/kubeadm-init.service"
+      }
+    ]
+  },
+  "systemd": {
+    "units": [
+      {
+        "enabled": true,
+        "name": "sshd.service"
+      },
+      {
+        "enabled": true,
+        "name": "bluefin-sysext-fetch.service"
+      }
+    ]
+  }
+}
